@@ -156,7 +156,7 @@ type Transaction = {
   amount: number;
   kind: "Manual" | "STK Push";
   ref: string;
-  status: "Pending" | "Completed";
+  status: "Pending" | "Completed" | "Failed";
   at: number;
 };
 const seedTransactions: Transaction[] = [
@@ -201,15 +201,61 @@ const seedTransactions: Transaction[] = [
     at: Date.now() - 167 * 60_000,
   },
 ];
-const seedUsers = seedTransactions.map((t, i) => ({
-  id: `U-00${i + 1}`,
-  email: t.email,
-  phone: ["254712345420", "254711345834", "254725345614", "254734345007"][i],
-  name: t.user,
-  balance: [84, 60, 12, 110][i],
-  total: [430, 280, 25, 750][i],
-  premium: i === 1,
-}));
+type AdminUser = {
+  id: string;
+  email: string | null;
+  balance_usd: number | string;
+  total_deposited_usd: number | string;
+  engine_tier: string;
+};
+
+type AdminDeposit = {
+  id: string;
+  user_id: string;
+  email: string | null;
+  amount_usd: number | string;
+  method: string;
+  phone_number: string | null;
+  mpesa_receipt: string | null;
+  reference_code: string;
+  status: string;
+  created_at: string;
+};
+
+type AdminAnalytics = {
+  total_deposits_usd: number | string;
+  total_deposits_kes: number | string;
+  manual_deposits_total_usd: number | string;
+  automatic_stk_deposits_total_usd: number | string;
+};
+
+async function loadAdminData(userId: string) {
+  if (!browserSupabase) throw new Error("Supabase is not configured.");
+
+  const { data: profile, error: profileError } = await browserSupabase
+    .from("profiles")
+    .select("role")
+    .eq("id", userId)
+    .maybeSingle();
+  if (profileError) throw new Error(profileError.message);
+  if (profile?.role !== "admin") throw new Error("Admin access required.");
+
+  const [analyticsResult, usersResult, depositsResult] = await Promise.all([
+    browserSupabase.rpc("admin_get_analytics"),
+    browserSupabase.rpc("admin_list_users"),
+    browserSupabase.rpc("admin_list_deposits", { p_limit: 200 }),
+  ]);
+  if (analyticsResult.error) throw new Error(analyticsResult.error.message);
+  if (usersResult.error) throw new Error(usersResult.error.message);
+  if (depositsResult.error) throw new Error(depositsResult.error.message);
+
+  const analyticsData = analyticsResult.data as AdminAnalytics[] | null;
+  return {
+    analytics: analyticsData?.[0] ?? null,
+    users: (usersResult.data ?? []) as AdminUser[],
+    deposits: (depositsResult.data ?? []) as AdminDeposit[],
+  };
+}
 
 type AppPath = "/" | "/trade" | "/admin_secret_portal";
 type Navigate = (event: MouseEvent<HTMLAnchorElement>, path: AppPath) => void;
@@ -2002,14 +2048,16 @@ function DepositForm({
 }
 
 function Admin({
-  tx,
-  onAdd,
+  authUser,
+  openAuth,
+  onSignOut,
   dark,
   toggleTheme,
   navigate,
 }: {
-  tx: Transaction[];
-  onAdd: (t: Transaction) => void;
+  authUser: User | null;
+  openAuth: () => void;
+  onSignOut: () => void;
   dark: boolean;
   toggleTheme: () => void;
   navigate: Navigate;
@@ -2017,59 +2065,176 @@ function Admin({
   const [filter, setFilter] = useState("All");
   const [tier, setTier] = useState("All Users");
   const [query, setQuery] = useState("");
-  const [users, setUsers] = useState(seedUsers);
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [tx, setTx] = useState<Transaction[]>([]);
+  const [analytics, setAnalytics] = useState<AdminAnalytics | null>(null);
   const [email, setEmail] = useState("");
   const [amount, setAmount] = useState("");
-  const [ref, setRef] = useState("");
-  const [notes, setNotes] = useState<Record<string, string>>({});
-  const [draftNote, setDraftNote] = useState("");
   const [message, setMessage] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setLoadError("");
+    if (!authUser) {
+      setLoading(false);
+      setUsers([]);
+      setTx([]);
+      setAnalytics(null);
+      return () => {
+        active = false;
+      };
+    }
+
+    void loadAdminData(authUser.id)
+      .then((data) => {
+        if (!active) return;
+        setUsers(data.users);
+        setAnalytics(data.analytics);
+        setTx(
+          data.deposits.map((deposit) => ({
+            id: deposit.id,
+            user: deposit.email || deposit.user_id,
+            email: deposit.email || "",
+            amount: Number(deposit.amount_usd),
+            kind: deposit.method === "manual_admin" ? "Manual" : "STK Push",
+            ref: deposit.phone_number || deposit.mpesa_receipt || deposit.reference_code,
+            status:
+              deposit.status === "completed"
+                ? "Completed"
+                : deposit.status === "failed"
+                  ? "Failed"
+                  : "Pending",
+            at: Date.parse(deposit.created_at),
+          })),
+        );
+      })
+      .catch((reason: unknown) => {
+        if (active) {
+          setLoadError(
+            reason instanceof Error ? reason.message : "Admin data could not be loaded.",
+          );
+          setUsers([]);
+          setTx([]);
+          setAnalytics(null);
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authUser]);
+
   const filtered = tx.filter((t) => filter === "All" || filter === t.kind || filter === t.status);
-  const completed = tx.filter((t) => t.status === "Completed");
-  const sum = (kind?: string) =>
-    completed.reduce((s, t) => s + (!kind || kind === t.kind ? t.amount : 0), 0);
+  const completed = (value: number | string | undefined) => Number(value ?? 0);
   const visibleUsers = users.filter(
     (u) =>
-      (tier === "All Users" || (tier === "Premium 70%") === u.premium) &&
-      `${u.id} ${u.email} ${u.phone}`.toLowerCase().includes(query.trim().toLowerCase()),
+      (tier === "All Users" || (tier === "Premium 70%") === (u.engine_tier === "premium")) &&
+      `${u.id} ${u.email ?? ""}`.toLowerCase().includes(query.trim().toLowerCase()),
   );
-  function add(e: FormEvent<HTMLFormElement>) {
+
+  async function refresh() {
+    if (!authUser) return;
+    const data = await loadAdminData(authUser.id);
+    setUsers(data.users);
+    setAnalytics(data.analytics);
+    setTx(
+      data.deposits.map((deposit) => ({
+        id: deposit.id,
+        user: deposit.email || deposit.user_id,
+        email: deposit.email || "",
+        amount: Number(deposit.amount_usd),
+        kind: deposit.method === "manual_admin" ? "Manual" : "STK Push",
+        ref: deposit.phone_number || deposit.mpesa_receipt || deposit.reference_code,
+        status:
+          deposit.status === "completed"
+            ? "Completed"
+            : deposit.status === "failed"
+              ? "Failed"
+              : "Pending",
+        at: Date.parse(deposit.created_at),
+      })),
+    );
+  }
+
+  async function add(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const user = users.find((u) =>
-      [u.email, u.id].some((v) => v.toLowerCase() === email.trim().toLowerCase()),
+    setMessage("");
+    const user = users.find(
+      (u) =>
+        u.id.toLowerCase() === email.trim().toLowerCase() ||
+        u.email?.toLowerCase() === email.trim().toLowerCase(),
     );
     if (!user) {
-      setMessage("Select a valid sample user by ID or email.");
+      setMessage("Select a valid user ID or email from the loaded user list.");
       return;
     }
-    if (!Number.isFinite(Number(amount)) || Number(amount) <= 0 || !ref.trim()) {
-      setMessage("Enter a positive amount and payment reference.");
+    if (!Number.isFinite(Number(amount)) || Number(amount) < 4) {
+      setMessage("The minimum manual deposit is $4.00.");
       return;
     }
-    const id = `TX-${1049 + tx.length - seedTransactions.length}`;
-    onAdd({
-      id,
-      user: user.name,
-      email: user.email,
-      amount: Number(amount),
-      kind: "Manual",
-      ref: ref.trim(),
-      status: "Completed",
-      at: Date.now(),
-    });
-    setNotes((n) => ({ ...n, [id]: draftNote.trim() }));
-    setUsers(
-      users.map((u) =>
-        u.id === user.id
-          ? { ...u, balance: u.balance + Number(amount), total: u.total + Number(amount) }
-          : u,
-      ),
-    );
-    setMessage(`Approved ${id} for ${user.name} in this preview.`);
-    setEmail("");
-    setAmount("");
-    setRef("");
-    setDraftNote("");
+    if (!browserSupabase || !authUser) {
+      setMessage("Sign in with an administrator account to record deposits.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const { error } = await browserSupabase.rpc("admin_manual_deposit_atomic", {
+        p_admin_id: authUser.id,
+        p_user_id: user.id,
+        p_amount_usd: Number(amount),
+        p_reference_code: `ADM${crypto.randomUUID().replace(/-/g, "").slice(0, 16).toUpperCase()}`,
+      });
+      if (error) throw new Error(error.message);
+      setEmail("");
+      setAmount("");
+      setMessage(`Manual deposit recorded for ${user.email || user.id}.`);
+      try {
+        await refresh();
+      } catch (reason) {
+        setMessage(
+          `Deposit recorded, but the dashboard could not refresh: ${reason instanceof Error ? reason.message : "unknown error"}`,
+        );
+      }
+    } catch (reason) {
+      setMessage(
+        reason instanceof Error ? reason.message : "Manual deposit could not be recorded.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function changeTier(user: AdminUser) {
+    if (!browserSupabase || !authUser) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      const { error } = await browserSupabase.rpc("admin_set_engine_tier", {
+        p_admin_id: authUser.id,
+        p_target_user_id: user.id,
+        p_new_tier: user.engine_tier === "premium" ? "standard" : "premium",
+      });
+      if (error) throw new Error(error.message);
+      setMessage(`Engine access updated for ${user.email || user.id}.`);
+      try {
+        await refresh();
+      } catch (reason) {
+        setMessage(
+          `Engine access updated, but the dashboard could not refresh: ${reason instanceof Error ? reason.message : "unknown error"}`,
+        );
+      }
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : "Engine access could not be updated.");
+    } finally {
+      setBusy(false);
+    }
   }
   return (
     <>
@@ -2086,6 +2251,15 @@ function Admin({
             >
               Trading workspace
             </a>
+            {authUser ? (
+              <button type="button" onClick={onSignOut} className={`${control} px-3 font-semibold`}>
+                Sign out
+              </button>
+            ) : (
+              <button type="button" onClick={openAuth} className={`${control} px-3 font-semibold`}>
+                Sign in
+              </button>
+            )}
             <IconButton
               name={dark ? "sun" : "moon"}
               label={dark ? "Switch to light mode" : "Switch to dark mode"}
@@ -2099,295 +2273,310 @@ function Admin({
           <div>
             <div className="mb-1.5 flex items-center gap-1.5 font-mono text-sm text-muted">
               <Icon name="lock" size={14} />
-              <span className="break-all">dashtrades.com/admin_secret_portal</span>
+              <span className="break-all">dashtrades.site/admin_secret_portal</span>
             </div>
             <h1 className="text-2xl font-extrabold tracking-tight sm:text-3xl">Admin Portal</h1>
           </div>
           <span className={`${pill} border border-stroke bg-panel text-muted`}>
-            SIMULATED ADMIN PREVIEW
+            {authUser ? "SUPABASE ADMIN DATA" : "ADMIN SIGN-IN REQUIRED"}
           </span>
         </div>
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          {[
-            ["Total Deposits", sum(), "case"],
-            ["Manual Deposits — Admin", sum("Manual"), "user"],
-            ["Automatic Deposits — STK Push", sum("STK Push"), "bolt"],
-            ["Exchange Rate Config", 0, "sliders"],
-          ].map(([label, value, icon], i) => (
-            <section key={label} className={`${card} p-4`}>
-              <div className="mb-3 flex items-center gap-2 font-semibold text-muted">
-                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-tint text-accent">
-                  <Icon name={String(icon)} size={16} />
-                </span>
-                {label}
+        {!authUser && (
+          <section className={`${card} space-y-3 p-5`}>
+            <h2 className="font-bold">Sign in to continue</h2>
+            <p className="text-muted">
+              Admin data is available only to accounts with the administrator role.
+            </p>
+            <button type="button" onClick={openAuth} className={primary}>
+              Sign in
+            </button>
+          </section>
+        )}
+        {authUser && loading && <p role="status">Loading administrator data…</p>}
+        {authUser && loadError && (
+          <p role="alert" className="rounded-lg border border-stroke bg-inset p-4 text-bad">
+            {loadError}
+          </p>
+        )}
+        {authUser && message && (
+          <p role="status" className="text-muted">
+            {message}
+          </p>
+        )}
+        {authUser && !loading && !loadError && (
+          <>
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              {[
+                ["Total Deposits", completed(analytics?.total_deposits_usd), "case"],
+                [
+                  "Manual Deposits — Admin",
+                  completed(analytics?.manual_deposits_total_usd),
+                  "user",
+                ],
+                [
+                  "Automatic Deposits — STK Push",
+                  completed(analytics?.automatic_stk_deposits_total_usd),
+                  "bolt",
+                ],
+                ["Exchange Rate Config", 0, "sliders"],
+              ].map(([label, value, icon], i) => (
+                <section key={label} className={`${card} p-4`}>
+                  <div className="mb-3 flex items-center gap-2 font-semibold text-muted">
+                    <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-tint text-accent">
+                      <Icon name={String(icon)} size={16} />
+                    </span>
+                    {label}
+                  </div>
+                  <div className="text-2xl font-bold tracking-tight">
+                    {i === 3 ? "$1 USD = 129 KES" : `$${number(Number(value))}`}
+                  </div>
+                  <div className="mt-1 text-muted">
+                    {i === 3
+                      ? "Min Deposit: $4 (516 KES)"
+                      : `${number(Number(value) * currencyRate, 0)} KES · Completed`}
+                  </div>
+                </section>
+              ))}
+            </div>
+            <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,13fr)_minmax(0,7fr)]">
+              <section className={`${card} min-w-0`}>
+                <div className="border-b border-stroke p-4">
+                  <h2 className="text-base font-bold">Deposit Management</h2>
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {["All", "STK Push", "Manual", "Pending", "Completed", "Failed"].map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        aria-pressed={filter === s}
+                        onClick={() => setFilter(s)}
+                        className={`min-h-11 rounded-lg border px-3 font-semibold ${s === filter ? "border-brand/40 bg-tint text-accent" : "border-stroke text-muted hover:bg-inset"}`}
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div
+                  className="overflow-x-auto"
+                  tabIndex={0}
+                  aria-label="Scrollable deposit records"
+                >
+                  <table className="w-full min-w-[760px] text-left">
+                    <thead className="bg-page text-muted">
+                      <tr>
+                        {[
+                          "Tx ID",
+                          "User",
+                          "Amount (USD / KES)",
+                          "Type",
+                          "Phone / Ref ID",
+                          "Status",
+                          "Timestamp",
+                        ].map((s) => (
+                          <th scope="col" key={s} className="px-3 py-3 font-semibold">
+                            {s}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filtered.map((t) => (
+                        <tr key={t.id} className="border-t border-stroke">
+                          <td className="whitespace-nowrap px-3 py-3 font-semibold">{t.id}</td>
+                          <td className="px-3 py-3">
+                            {t.user}
+                            <div className="text-muted">{t.email}</div>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-3 font-semibold">
+                            ${number(t.amount)}
+                            <div className="font-normal text-muted">
+                              {number(t.amount * currencyRate, 0)} KES
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-3">
+                            <span
+                              className={`${pill} ${t.kind === "Manual" ? "bg-tint text-accent" : "bg-inset text-good"}`}
+                            >
+                              {t.kind}
+                            </span>
+                          </td>
+                          <td className="px-3 py-3">{t.ref}</td>
+                          <td
+                            className={`px-3 py-3 font-semibold ${t.status === "Pending" ? "text-accent" : t.status === "Failed" ? "text-bad" : "text-good"}`}
+                          >
+                            {t.status}
+                          </td>
+                          <td className="px-3 py-3 text-muted">
+                            <time dateTime={new Date(t.at).toISOString()}>
+                              {new Date(t.at).toLocaleString([], {
+                                month: "short",
+                                day: "numeric",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                            </time>
+                          </td>
+                        </tr>
+                      ))}
+                      {!filtered.length && (
+                        <tr>
+                          <td colSpan={7} className="p-6 text-center text-muted">
+                            No matching deposits.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+              <section className={`${card} p-4`}>
+                <h2 className="mb-3 text-base font-bold">Add Manual Deposit</h2>
+                <form onSubmit={add} className="grid gap-3 sm:grid-cols-2">
+                  <label className="font-semibold sm:col-span-2">
+                    User ID / Email
+                    <input
+                      list="admin-users"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="Search by ID or email"
+                      className={`${field} mt-1 font-normal`}
+                    />
+                    <datalist id="admin-users">
+                      {users.map((u) => (
+                        <option key={u.id} value={u.email ?? ""}>
+                          {u.id}
+                        </option>
+                      ))}
+                    </datalist>
+                  </label>
+                  <label className="font-semibold">
+                    Amount (USD)
+                    <input
+                      required
+                      type="number"
+                      min="4"
+                      max="1000000"
+                      step=".01"
+                      value={amount}
+                      onChange={(e) => setAmount(e.target.value)}
+                      placeholder="0.00"
+                      className={`${field} mt-1 font-normal`}
+                    />
+                  </label>
+                  <label className="font-semibold">
+                    Amount (KES)
+                    <input
+                      readOnly
+                      value={number((Number(amount) || 0) * currencyRate)}
+                      className={`${field} mt-1 font-normal`}
+                    />
+                  </label>
+                  <p className="text-sm text-muted sm:col-span-2">
+                    A unique audit reference is generated automatically. Deposits are credited
+                    immediately.
+                  </p>
+                  <button className={`${primary} sm:col-span-2`} disabled={busy}>
+                    {busy ? "Saving…" : "Record Manual Deposit"}
+                  </button>
+                </form>
+              </section>
+            </div>
+            <section className={`${card} min-w-0`}>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stroke p-4">
+                <h2 className="text-base font-bold">Trading Engine Access Control</h2>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    aria-label="Search users by ID or email"
+                    placeholder="Search by ID or email"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    className={`${field} w-auto max-w-full`}
+                  />
+                  <select
+                    aria-label="Filter engine tier"
+                    value={tier}
+                    onChange={(e) => setTier(e.target.value)}
+                    className={`${field} w-auto`}
+                  >
+                    {["All Users", "Standard 25%", "Premium 70%"].map((s) => (
+                      <option key={s}>{s}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              <div className="text-2xl font-bold tracking-tight">
-                {i === 3 ? "$1 USD = 129 KES" : `$${number(Number(value))}`}
+              <div
+                className="overflow-x-auto"
+                tabIndex={0}
+                aria-label="Scrollable user engine access table"
+              >
+                <table className="w-full min-w-[650px] text-left">
+                  <thead className="bg-page text-muted">
+                    <tr>
+                      {[
+                        "User ID & Email",
+                        "Balance (USD / KES)",
+                        "Total Deposited",
+                        "Current Engine Tier",
+                        "Action",
+                      ].map((s) => (
+                        <th key={s} scope="col" className="px-4 py-3 font-semibold">
+                          {s}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleUsers.map((u) => (
+                      <tr key={u.id} className="border-t border-stroke">
+                        <td className="px-4 py-2">
+                          <strong>{u.id}</strong>
+                          <div className="text-muted">{u.email}</div>
+                        </td>
+                        <td className="px-4 py-2">
+                          ${number(Number(u.balance_usd))} /{" "}
+                          {number(Number(u.balance_usd) * currencyRate, 0)} KES
+                        </td>
+                        <td className="px-4 py-2">${number(Number(u.total_deposited_usd))}</td>
+                        <td className="px-4 py-2">
+                          <span
+                            className={`${pill} ${u.engine_tier === "premium" ? "bg-tint text-accent" : "bg-inset text-muted"}`}
+                          >
+                            {u.engine_tier === "premium" ? "Premium • 70%" : "Standard • 25%"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2">
+                          <button
+                            type="button"
+                            aria-label={`${u.engine_tier === "premium" ? "Revert to 25%" : "Upgrade to 70%"} for ${u.email}`}
+                            onClick={() => void changeTier(u)}
+                            disabled={busy}
+                            className={`${control} px-3 font-semibold disabled:cursor-not-allowed disabled:opacity-60 ${u.engine_tier === "premium" ? "text-muted" : "text-accent"}`}
+                          >
+                            {u.engine_tier === "premium" ? "Revert to 25%" : "Upgrade to 70%"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                    {!visibleUsers.length && (
+                      <tr>
+                        <td colSpan={5} className="p-6 text-center text-muted">
+                          No users match this search.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
-              <div className="mt-1 text-muted">
-                {i === 3
-                  ? "Min Deposit: $4 (516 KES)"
-                  : `${number(Number(value) * currencyRate, 0)} KES · Completed`}
+              <div className="flex items-start gap-2 border-t border-stroke p-4 text-muted">
+                <Icon name="info" size={17} />
+                <p>
+                  Tier changes are saved to Supabase and recorded in the engine access audit log.
+                </p>
               </div>
             </section>
-          ))}
-        </div>
-        <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,13fr)_minmax(0,7fr)]">
-          <section className={`${card} min-w-0`}>
-            <div className="border-b border-stroke p-4">
-              <h2 className="text-base font-bold">Deposit Management</h2>
-              <div className="mt-3 flex flex-wrap gap-1.5">
-                {["All", "STK Push", "Manual", "Pending", "Completed"].map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    aria-pressed={filter === s}
-                    onClick={() => setFilter(s)}
-                    className={`min-h-11 rounded-lg border px-3 font-semibold ${s === filter ? "border-brand/40 bg-tint text-accent" : "border-stroke text-muted hover:bg-inset"}`}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="overflow-x-auto" tabIndex={0} aria-label="Scrollable deposit records">
-              <table className="w-full min-w-[760px] text-left">
-                <thead className="bg-page text-muted">
-                  <tr>
-                    {[
-                      "Tx ID",
-                      "User",
-                      "Amount (USD / KES)",
-                      "Type",
-                      "Phone / Ref ID",
-                      "Status",
-                      "Timestamp",
-                    ].map((s) => (
-                      <th scope="col" key={s} className="px-3 py-3 font-semibold">
-                        {s}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {filtered.map((t) => (
-                    <tr key={t.id} className="border-t border-stroke">
-                      <td className="whitespace-nowrap px-3 py-3 font-semibold">{t.id}</td>
-                      <td className="px-3 py-3">
-                        {t.user}
-                        <div className="text-muted">{t.email}</div>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3 font-semibold">
-                        ${number(t.amount)}
-                        <div className="font-normal text-muted">
-                          {number(t.amount * currencyRate, 0)} KES
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3">
-                        <span
-                          className={`${pill} ${t.kind === "Manual" ? "bg-tint text-accent" : "bg-inset text-good"}`}
-                        >
-                          {t.kind}
-                        </span>
-                      </td>
-                      <td className="px-3 py-3">
-                        {t.ref}
-                        {notes[t.id] && (
-                          <div className="max-w-40 break-words text-muted">{notes[t.id]}</div>
-                        )}
-                      </td>
-                      <td
-                        className={`px-3 py-3 font-semibold ${t.status === "Pending" ? "text-accent" : "text-good"}`}
-                      >
-                        {t.status}
-                      </td>
-                      <td className="px-3 py-3 text-muted">
-                        <time dateTime={new Date(t.at).toISOString()}>
-                          {new Date(t.at).toLocaleString([], {
-                            month: "short",
-                            day: "numeric",
-                            hour: "2-digit",
-                            minute: "2-digit",
-                          })}
-                        </time>
-                      </td>
-                    </tr>
-                  ))}
-                  {!filtered.length && (
-                    <tr>
-                      <td colSpan={7} className="p-6 text-center text-muted">
-                        No matching deposits.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-          <section className={`${card} p-4`}>
-            <h2 className="mb-3 text-base font-bold">Add Manual Deposit</h2>
-            <form onSubmit={add} className="grid gap-3 sm:grid-cols-2">
-              <label className="font-semibold sm:col-span-2">
-                User ID / Email
-                <input
-                  list="sample-users"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="Search by ID or email"
-                  className={`${field} mt-1 font-normal`}
-                />
-                <datalist id="sample-users">
-                  {users.map((u) => (
-                    <option key={u.id} value={u.email}>
-                      {u.id} · {u.name}
-                    </option>
-                  ))}
-                </datalist>
-              </label>
-              <label className="font-semibold">
-                Amount (USD)
-                <input
-                  required
-                  type="number"
-                  min=".01"
-                  step=".01"
-                  value={amount}
-                  onChange={(e) => setAmount(e.target.value)}
-                  placeholder="0.00"
-                  className={`${field} mt-1 font-normal`}
-                />
-              </label>
-              <label className="font-semibold">
-                Amount (KES)
-                <input
-                  readOnly
-                  value={number((Number(amount) || 0) * currencyRate)}
-                  className={`${field} mt-1 font-normal`}
-                />
-              </label>
-              <label className="font-semibold sm:col-span-2">
-                M-Pesa / Bank Reference ID
-                <input
-                  required
-                  value={ref}
-                  onChange={(e) => setRef(e.target.value)}
-                  placeholder="e.g. MP-784291"
-                  className={`${field} mt-1 font-normal`}
-                />
-              </label>
-              <label className="font-semibold sm:col-span-2">
-                Notes
-                <textarea
-                  value={draftNote}
-                  onChange={(e) => setDraftNote(e.target.value)}
-                  rows={2}
-                  placeholder="Optional notes"
-                  className={`${field} mt-1 py-2 font-normal`}
-                />
-              </label>
-              <button className={`${primary} sm:col-span-2`}>Approve Manual Deposit</button>
-              {message && (
-                <p role="status" className="text-muted sm:col-span-2">
-                  {message}
-                </p>
-              )}
-            </form>
-          </section>
-        </div>
-        <section className={`${card} min-w-0`}>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stroke p-4">
-            <h2 className="text-base font-bold">Trading Engine Access Control</h2>
-            <div className="flex flex-wrap gap-2">
-              <input
-                aria-label="Search users by ID, email or phone"
-                placeholder="Search by ID, email or phone"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                className={`${field} w-auto max-w-full`}
-              />
-              <select
-                aria-label="Filter engine tier"
-                value={tier}
-                onChange={(e) => setTier(e.target.value)}
-                className={`${field} w-auto`}
-              >
-                {["All Users", "Standard 25%", "Premium 70%"].map((s) => (
-                  <option key={s}>{s}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-          <div
-            className="overflow-x-auto"
-            tabIndex={0}
-            aria-label="Scrollable user engine access table"
-          >
-            <table className="w-full min-w-[650px] text-left">
-              <thead className="bg-page text-muted">
-                <tr>
-                  {[
-                    "User ID & Email",
-                    "Balance (USD / KES)",
-                    "Total Deposited",
-                    "Current Engine Tier",
-                    "Action",
-                  ].map((s) => (
-                    <th key={s} scope="col" className="px-4 py-3 font-semibold">
-                      {s}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {visibleUsers.map((u) => (
-                  <tr key={u.id} className="border-t border-stroke">
-                    <td className="px-4 py-2">
-                      <strong>{u.id}</strong>
-                      <div className="text-muted">{u.email}</div>
-                    </td>
-                    <td className="px-4 py-2">
-                      ${number(u.balance)} / {number(u.balance * currencyRate, 0)} KES
-                    </td>
-                    <td className="px-4 py-2">${number(u.total)}</td>
-                    <td className="px-4 py-2">
-                      <span
-                        className={`${pill} ${u.premium ? "bg-tint text-accent" : "bg-inset text-muted"}`}
-                      >
-                        {u.premium ? "Premium • 70%" : "Standard • 25%"}
-                      </span>
-                    </td>
-                    <td className="px-4 py-2">
-                      <button
-                        type="button"
-                        aria-label={`${u.premium ? "Revert to 25%" : "Upgrade to 70%"} for ${u.email}`}
-                        onClick={() =>
-                          setUsers(
-                            users.map((v) => (v.id === u.id ? { ...v, premium: !v.premium } : v)),
-                          )
-                        }
-                        className={`${control} px-3 font-semibold ${u.premium ? "text-muted" : "text-accent"}`}
-                      >
-                        {u.premium ? "Revert to 25%" : "Upgrade to 70%"}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {!visibleUsers.length && (
-                  <tr>
-                    <td colSpan={5} className="p-6 text-center text-muted">
-                      No users match this search.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <div className="flex items-start gap-2 border-t border-stroke p-4 text-muted">
-            <Icon name="info" size={17} />
-            <p>Tier changes update this preview only. No live trading engine is connected.</p>
-          </div>
-        </section>
+          </>
+        )}
       </main>
     </>
   );
@@ -2705,13 +2894,44 @@ export default function App() {
     );
   if (path === "/admin_secret_portal")
     return (
-      <Admin
-        tx={tx}
-        onAdd={(t) => setTx((old) => [t, ...old])}
-        dark={dark}
-        toggleTheme={() => setDark(!dark)}
-        navigate={navigate}
-      />
+      <>
+        <Admin
+          authUser={authUser}
+          openAuth={() => setPanel("Auth")}
+          onSignOut={() => {
+            void browserSupabase?.auth.signOut();
+            setAuthUser(null);
+          }}
+          dark={dark}
+          toggleTheme={() => setDark(!dark)}
+          navigate={navigate}
+        />
+        {panel === "Auth" && (
+          <Modal title={authUser ? "Account" : "Log in or sign up"} onClose={() => setPanel("")}>
+            {authUser ? (
+              <div className="space-y-2">
+                <p className="rounded-lg bg-inset p-3">
+                  <strong>Signed in</strong>
+                  <span className="block break-all text-muted">{authUser.email}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void browserSupabase?.auth.signOut();
+                    setAuthUser(null);
+                    setPanel("");
+                  }}
+                  className={`${primary} w-full`}
+                >
+                  Log out
+                </button>
+              </div>
+            ) : (
+              <AuthForm onSuccess={setAuthUser} onClose={() => setPanel("")} />
+            )}
+          </Modal>
+        )}
+      </>
     );
   return (
     <>

@@ -5,7 +5,7 @@ The Express API is a separate Node.js process from the Vite frontend. It uses Su
 ## Supabase setup
 
 1. Create a Supabase project and copy its project URL, anon key, and service-role key into `.env` using `.env.example`.
-2. Apply `supabase/migrations/001_init_dashtrades.sql` in the Supabase SQL Editor (or with the Supabase CLI).
+2. Apply `supabase/migrations/001_init_dashtrades.sql`, then `supabase/migrations/002_admin_browser_access.sql`, in the Supabase SQL Editor (or with the Supabase CLI).
 3. Enable email/password or OTP sign-in in **Authentication → Providers**. The migration trigger creates every new profile with the `user` role and `standard` engine access.
 4. Bootstrap your first administrator by signing up normally, then setting that user's profile role to `admin` in a trusted SQL session. Never expose a role-promotion endpoint:
 
@@ -16,7 +16,7 @@ The Express API is a separate Node.js process from the Vite frontend. It uses Su
    ```
 
 5. Configure the MakamescoPay API URL/key and webhook signing secret. Point its callback URL to `/api/deposits/makamescopay-webhook`; the callback must include the fields in the webhook example below, and its `x-makamescopay-signature` header must be the lowercase hex HMAC-SHA256 of the exact raw JSON body.
-6. Use a long random `ADMIN_PORTAL_SECRET_KEY`. Admin API calls require both an admin Supabase JWT and this value in `x-admin-portal-key`.
+6. Use a long random `ADMIN_PORTAL_SECRET_KEY` for the Express admin API routes, which require both an admin Supabase JWT and this value in `x-admin-portal-key`. The browser admin portal uses the signed-in Supabase session and migration 002's admin-checked RPCs; never expose the service-role key or admin portal secret in frontend variables.
 
 The migration grants authenticated users read-only access to their own public profile, deposit, and trade columns. Internal fields such as engine tier, provider identifiers, and engine audit metadata are not selectable by the client. All writes and all RPCs are restricted to the backend service role.
 

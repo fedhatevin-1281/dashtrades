@@ -118,7 +118,24 @@ const sample = [
 ];
 const baseBias = [9.8, 10.4, 10.6, 8.1, 9.5, 10.1, 11.7, 9.4, 10, 10.4];
 const currencyRate = 129;
-const apiBaseUrl = (import.meta.env.VITE_API_URL || "http://localhost:3001").replace(/\/$/, "");
+type LiveFeedStatus = "connecting" | "live" | "offline";
+type LiveTick = { quote: number; epoch: number };
+const liveMarketSymbols = [
+  "R_10",
+  "1HZ10V",
+  "R_25",
+  "1HZ25V",
+  "R_50",
+  "1HZ50V",
+  "R_75",
+  "1HZ75V",
+  "R_100",
+  "1HZ100V",
+];
+const apiBaseUrl = (
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.PROD ? "" : "http://localhost:3001")
+).replace(/\/$/, "");
 
 async function apiRequest(path: string, options: RequestInit = {}) {
   if (!browserSupabase) throw new Error("Authentication is not configured.");
@@ -369,7 +386,7 @@ const questions = [
   {
     question: "Can the chart or digit bias predict my next trade?",
     answer:
-      "No. The chart shows synthetic market data and digit bias describes a sample distribution. Neither tells you what will happen on the next tick.",
+      "No. Chart history and digit bias summarize recent market activity. Neither predicts what the next tick will do.",
   },
   {
     question: "Will my checklist and planner settings be saved?",
@@ -399,7 +416,7 @@ function HomePreview({ stake, limit }: { stake: number; limit: number }) {
         <span className="inline-flex items-center gap-2 font-mono text-xs font-semibold tracking-wide text-accent uppercase">
           <span className="size-2 rounded-full bg-brand" /> Workspace preview
         </span>
-        <span className={`${pill} border border-brand/30 bg-panel text-muted`}>SIMULATED</span>
+        <span className={`${pill} border border-brand/30 bg-panel text-muted`}>WORKSPACE</span>
       </figcaption>
       <div className="overflow-hidden rounded-2xl border border-[#393b41] bg-[#16191e] text-[#f6f8fa] shadow-[0_18px_32px_-20px_#251205]">
         <div className="flex items-center gap-2.5 border-b border-[#363a42] px-3 py-3 sm:px-4">
@@ -408,7 +425,7 @@ function HomePreview({ stake, limit }: { stake: number; limit: number }) {
           </span>
           <div>
             <p className="font-semibold">Volatility 10 (1s) Index</p>
-            <p className="text-xs text-[#adb5c2]">Synthetic market</p>
+            <p className="text-xs text-[#adb5c2]">Market preview</p>
           </div>
           <span className="ml-auto font-mono text-sm font-semibold">{number(current.price)}</span>
         </div>
@@ -477,7 +494,7 @@ function HomePreview({ stake, limit }: { stake: number; limit: number }) {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-x-2 px-3 pb-2 sm:px-4">
           <span className="flex items-center gap-2 text-xs text-[#adb5c2]">
-            <span className="size-1.5 rounded-full bg-[#6cce8c]" /> Demo feed
+            <span className="size-1.5 rounded-full bg-[#6cce8c]" /> Workspace preview
           </span>
           <div className="flex gap-0.5" role="group" aria-label="Preview chart time range">
             {previewRanges.map(({ minutes }, i) => (
@@ -920,7 +937,7 @@ function Home({
             </h1>
             <p className="mt-5 max-w-[460px] text-base leading-relaxed text-muted sm:mt-6 sm:text-lg">
               dashtrades is a trading platform focused on discipline. Set your limits, practice on
-              simulated markets, and review each session to see whether you followed your plan.
+              live markets, and review each session to see whether you followed your plan.
             </p>
             <div className="mt-6 flex flex-wrap items-center gap-2.5 sm:mt-7">
               <a
@@ -1150,11 +1167,15 @@ function MarketChart({
   setMarket,
   price,
   tick,
+  history,
+  feedStatus,
 }: {
   market: number;
   setMarket: (n: number) => void;
   price: number;
   tick: number;
+  history: LiveTick[];
+  feedStatus: LiveFeedStatus;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [query, setQuery] = useState("");
@@ -1171,16 +1192,17 @@ function MarketChart({
     document.addEventListener("pointerdown", dismiss);
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [expanded]);
-  const data = sample
+  const source = history.length
+    ? history.map((item) => item.quote)
+    : sample.map((value) => 9451.36 + value);
+  const data = source
     .slice(zoom * 12)
-    .filter((_, i) => interval === 1 || i % 3 === 0 || i === sample.length - zoom * 12 - 1);
+    .filter((_, i) => interval === 1 || i % 3 === 0 || i === source.length - zoom * 12 - 1);
+  const minimum = Math.min(...data);
+  const range = Math.max(...data) - minimum || 1;
   const points = data.map((v, i) => [
     (i * 1000) / (data.length - 1),
-    213 -
-      (v +
-        (market === 1 ? 0 : Math.sin(i * 0.5 + market) * 7) +
-        (i > data.length - 5 ? Math.sin(tick + i) * Math.min(tick, 2) : 0)) *
-        3.25,
+    213 - ((v - minimum) / range) * 170,
   ]);
   const line = points.map(([x, y]) => `${x},${y}`).join(" ");
   const lastY = points[points.length - 1][1];
@@ -1219,7 +1241,9 @@ function MarketChart({
               <strong className="block text-sm tracking-tight sm:text-[15px]">
                 {markets[market]}
               </strong>
-              <span className="mt-0.5 hidden text-xs text-muted sm:block">Synthetic index</span>
+              <span className="mt-0.5 hidden text-xs text-muted sm:block">
+                {feedStatus === "live" ? "Live market" : feedStatus === "connecting" ? "Connecting…" : "Feed unavailable"}
+              </span>
             </span>
             <Icon name="chevron" size={15} />
           </button>
@@ -1309,7 +1333,7 @@ function MarketChart({
         <div className="absolute inset-y-4 right-[59px] left-[57px] mb-6 sm:right-[76px] sm:left-[67px]">
           <svg
             role="img"
-            aria-label={`${markets[market]} simulated ${candle ? "candlestick" : "line"} chart`}
+            aria-label={`${markets[market]} live ${candle ? "candlestick" : "line"} chart`}
             viewBox="0 0 1000 260"
             preserveAspectRatio="none"
             className="h-full w-full overflow-visible"
@@ -1458,8 +1482,23 @@ function MarketChart({
   );
 }
 
-function DigitBias({ market, last }: { market: number; last: number }) {
-  const bias = baseBias.map((_, i) => baseBias[(i + market + 9) % 10]);
+function DigitBias({
+  market,
+  last,
+  history,
+}: {
+  market: number;
+  last: number;
+  history: LiveTick[];
+}) {
+  const liveBias = Array.from({ length: 10 }, (_, digit) =>
+    history.length
+      ? (history.filter((item) => Math.round(item.quote * 100) % 10 === digit).length /
+          history.length) *
+        100
+      : baseBias[digit],
+  );
+  const bias = liveBias;
   const hot = bias.indexOf(Math.max(...bias));
   const cold = bias.indexOf(Math.min(...bias));
   const even = bias.reduce((sum, value, i) => sum + (i % 2 === 0 ? value : 0), 0);
@@ -1476,7 +1515,7 @@ function DigitBias({ market, last }: { market: number; last: number }) {
               <span className="ml-1 text-xs font-medium text-muted">/ Even &amp; Odd</span>
             </h2>
             <p className="hidden text-xs text-muted sm:block">
-              {markets[market]} · Last 1,000 simulated ticks
+              {markets[market]} · Live tick sample
             </p>
           </div>
         </div>
@@ -2589,6 +2628,9 @@ export default function App() {
   const [mpesaPhone, setMpesaPhone] = useState("");
   const [market, setMarket] = useState(1);
   const [tick, setTick] = useState(0);
+  const [liveHistory, setLiveHistory] = useState<LiveTick[]>([]);
+  const [livePrice, setLivePrice] = useState<number | null>(null);
+  const [liveFeedStatus, setLiveFeedStatus] = useState<LiveFeedStatus>("connecting");
   const [contract, setContract] = useState(0);
   const [positionTab, setPositionTab] = useState(0);
   const [demo, setDemo] = useState(false);
@@ -2616,6 +2658,46 @@ export default function App() {
       timers.current.forEach(clearTimeout);
     };
   }, []);
+  useEffect(() => {
+    let socket: WebSocket | undefined;
+    let stopped = false;
+    setLiveFeedStatus("connecting");
+    setLiveHistory([]);
+    setLivePrice(null);
+    const symbol = liveMarketSymbols[market];
+    try {
+      socket = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
+      socket.onopen = () => {
+        socket?.send(JSON.stringify({ ticks: symbol, subscribe: 1 }));
+      };
+      socket.onmessage = (event) => {
+        if (stopped) return;
+        const message = JSON.parse(String(event.data));
+        const quote = Number(message.tick?.quote);
+        const epoch = Number(message.tick?.epoch);
+        if (!Number.isFinite(quote) || !Number.isFinite(epoch)) return;
+        setLiveFeedStatus("live");
+        setLivePrice(quote);
+        setLiveHistory((history) => [
+          ...history.slice(-119),
+          { quote, epoch },
+        ]);
+      };
+      socket.onerror = () => setLiveFeedStatus("offline");
+      socket.onclose = () => {
+        if (!stopped) setLiveFeedStatus("offline");
+      };
+    } catch {
+      setLiveFeedStatus("offline");
+    }
+    return () => {
+      stopped = true;
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ forget_all: "ticks" }));
+      }
+      socket?.close();
+    };
+  }, [market]);
   useEffect(() => {
     const pop = () => {
       setPath(getPath());
@@ -2680,8 +2762,9 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [notice]);
   const getPrice = (atTick: number) =>
+    livePrice ??
     Math.round((9451.36 + (market - 1) * 229.17 + Math.sin(atTick * 1.51) * 0.22) * 100) / 100;
-  const price = getPrice(tick);
+  const price = livePrice ?? getPrice(tick);
   const last = Math.round(price * 100) % 10;
   const balance = demo ? 1000 + trades.reduce((s, t) => s + (t.pnl ?? -t.stake), 0) : liveBalance;
   const navigate: Navigate = (e, destination) => {
@@ -3021,11 +3104,24 @@ export default function App() {
               Trading Workspace
             </h1>
             <p className="mt-0.5 hidden text-muted sm:block">
-              Monitor synthetic markets and manage your positions.
+              Monitor live markets and manage your positions.
             </p>
           </div>
           <div className="mb-0.5 inline-flex items-center gap-2 rounded-full border border-stroke bg-panel px-2.5 py-1.5 text-xs font-semibold text-muted sm:px-3 sm:py-2">
-            <span className="size-2 rounded-full bg-good ring-2 ring-good/15" /> Simulated feed
+            <span
+              className={`size-2 rounded-full ring-2 ${
+                liveFeedStatus === "live"
+                  ? "bg-good ring-good/15"
+                  : liveFeedStatus === "connecting"
+                    ? "bg-[#e3a008] ring-[#e3a008]/15"
+                    : "bg-bad ring-bad/15"
+              }`}
+            />
+            {liveFeedStatus === "live"
+              ? "Live feed"
+              : liveFeedStatus === "connecting"
+                ? "Connecting feed"
+                : "Feed unavailable"}
           </div>
         </div>
         <ContractTabs selected={contract} onChange={setContract} className="mb-3 lg:hidden" />
@@ -3034,8 +3130,15 @@ export default function App() {
             <Positions trades={trades} tab={positionTab} setTab={setPositionTab} />
           </aside>
           <div className="grid min-w-0 content-start gap-3 xl:gap-4">
-            <MarketChart market={market} setMarket={setMarket} price={price} tick={tick} />
-            <DigitBias market={market} last={last} />
+            <MarketChart
+              market={market}
+              setMarket={setMarket}
+              price={price}
+              tick={tick}
+              history={liveHistory}
+              feedStatus={liveFeedStatus}
+            />
+            <DigitBias market={market} last={last} history={liveHistory} />
           </div>
           <Ticket
             contract={contract}
@@ -3265,7 +3368,7 @@ export default function App() {
               <li>Choose a volatility index and a contract type.</li>
               <li>Set your stake and choose an outcome. Follow the result in Positions.</li>
               <li>
-                Use the digit-bias panel to explore the sample distribution. It does not predict
+                Use the digit-bias panel to review live tick distribution. It does not predict
                 future ticks.
               </li>
             </ol>
@@ -3279,7 +3382,7 @@ export default function App() {
               <button type="button" className={`${primary} w-full`} onClick={() => setScan(true)}>
                 Scan {markets[market]}
               </button>
-              {scan && <DigitBias market={market} last={last} />}
+              {scan && <DigitBias market={market} last={last} history={liveHistory} />}
             </div>
           )}
           {panel === "Live Chat" && (

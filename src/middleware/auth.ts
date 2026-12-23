@@ -33,6 +33,29 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   next();
 }
 
+export async function optionalAuth(req: Request, res: Response, next: NextFunction) {
+  const authorization = req.header("authorization");
+  if (!authorization) {
+    next();
+    return;
+  }
+
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  if (!match) {
+    res.status(401).json({ error: "Invalid authorization header" });
+    return;
+  }
+
+  const { data, error } = await supabaseAuth.auth.getUser(match[1]);
+  if (error || !data.user) {
+    res.status(401).json({ error: "Invalid or expired access token" });
+    return;
+  }
+
+  req.authUser = { id: data.user.id, email: data.user.email };
+  next();
+}
+
 export async function requireAdmin(req: Request, res: Response, next: NextFunction) {
   const secret = process.env.ADMIN_PORTAL_SECRET_KEY;
   if (!secret || req.header("x-admin-portal-key") !== secret) {

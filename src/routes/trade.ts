@@ -6,7 +6,7 @@ import { supabaseAdmin } from "../config/supabase.js";
 import * as engine25 from "../engines/engine25.js";
 import * as engine70 from "../engines/engine70.js";
 import type { ContractType } from "../engines/types.js";
-import { requireAuth } from "../middleware/auth.js";
+import { optionalAuth, requireAuth } from "../middleware/auth.js";
 
 const tradeSchema = z
   .object({
@@ -38,6 +38,40 @@ const tradeSchema = z
   });
 
 export const tradeRouter = Router();
+
+const feedSchema = z.object({
+  count: z.coerce.number().int().min(1).max(20).default(20),
+});
+
+tradeRouter.get("/feed", optionalAuth, async (req, res) => {
+  const parsed = feedSchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid engine feed request" });
+    return;
+  }
+
+  let engineTier = "standard";
+  if (req.authUser) {
+    const profileResult = await supabaseAdmin
+      .from("profiles")
+      .select("engine_tier")
+      .eq("id", req.authUser.id)
+      .maybeSingle();
+    if (profileResult.error) {
+      console.error("Could not read chart engine access:", profileResult.error.message);
+      res.status(503).json({ error: "Engine feed is temporarily unavailable" });
+      return;
+    }
+    engineTier = profileResult.data?.engine_tier === "premium" ? "premium" : "standard";
+  }
+
+  const engine = engineTier === "premium" ? engine70 : engine25;
+  const ticks = Array.from(
+    { length: parsed.data.count },
+    () => engine.runTrade("even_odd", "even").resultDigit,
+  );
+  res.json({ engine_tier: engineTier, ticks });
+});
 
 tradeRouter.post("/execute", requireAuth, async (req, res) => {
   const parsed = tradeSchema.safeParse(req.body);

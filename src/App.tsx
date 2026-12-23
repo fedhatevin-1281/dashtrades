@@ -120,34 +120,24 @@ const baseBias = [9.8, 10.4, 10.6, 8.1, 9.5, 10.1, 11.7, 9.4, 10, 10.4];
 const currencyRate = 129;
 type LiveFeedStatus = "connecting" | "live" | "offline";
 type LiveTick = { quote: number; epoch: number };
-const liveMarketSymbols = [
-  "R_10",
-  "1HZ10V",
-  "R_25",
-  "1HZ25V",
-  "R_50",
-  "1HZ50V",
-  "R_75",
-  "1HZ75V",
-  "R_100",
-  "1HZ100V",
-];
 const apiBaseUrl = (
   import.meta.env.VITE_API_URL ||
   (import.meta.env.PROD ? "" : "http://localhost:3001")
 ).replace(/\/$/, "");
 
-async function apiRequest(path: string, options: RequestInit = {}) {
-  if (!browserSupabase) throw new Error("Authentication is not configured.");
-  const { data } = await browserSupabase.auth.getSession();
+async function apiRequest(path: string, options: RequestInit = {}, requireAuth = true) {
+  if (!browserSupabase && requireAuth) throw new Error("Authentication is not configured.");
+  const { data } = browserSupabase
+    ? await browserSupabase.auth.getSession()
+    : { data: { session: null } };
   const accessToken = data.session?.access_token;
-  if (!accessToken) throw new Error("Log in before using the live account.");
+  if (!accessToken && requireAuth) throw new Error("Log in before using the live account.");
 
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...options,
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${accessToken}`,
+      ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
       ...(options.headers || {}),
     },
   });
@@ -2624,6 +2614,7 @@ function Admin({
 export default function App() {
   const [dark, setDark] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [liveBalance, setLiveBalance] = useState(0);
   const [mpesaPhone, setMpesaPhone] = useState("");
   const [market, setMarket] = useState(1);
@@ -2659,45 +2650,60 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
-    let socket: WebSocket | undefined;
+    if (path !== "/trade" || !authReady || !authUser) {
+      setLiveFeedStatus("connecting");
+      setLiveHistory([]);
+      setLivePrice(null);
+      return;
+    }
+
     let stopped = false;
+    let timer: number | undefined;
+    let queuedDigits: number[] = [];
+    let retryDelay = 2400;
     setLiveFeedStatus("connecting");
     setLiveHistory([]);
     setLivePrice(null);
-    const symbol = liveMarketSymbols[market];
-    try {
-      socket = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=1089");
-      socket.onopen = () => {
-        socket?.send(JSON.stringify({ ticks: symbol, subscribe: 1 }));
-      };
-      socket.onmessage = (event) => {
-        if (stopped) return;
-        const message = JSON.parse(String(event.data));
-        const quote = Number(message.tick?.quote);
-        const epoch = Number(message.tick?.epoch);
-        if (!Number.isFinite(quote) || !Number.isFinite(epoch)) return;
+    const emitNextTick = async () => {
+      if (stopped) return;
+      try {
+        if (queuedDigits.length === 0) {
+          const feed = await apiRequest("/api/trade/feed?count=20", {}, false);
+          if (stopped) return;
+          if (
+            !Array.isArray(feed.ticks) ||
+            feed.ticks.length === 0 ||
+            feed.ticks.some((digit: number) => !Number.isInteger(digit) || digit < 0 || digit > 9)
+          ) {
+            throw new Error("The engine returned an invalid chart tick batch.");
+          }
+          queuedDigits = [...feed.ticks];
+        }
+
+        const digit = queuedDigits.shift();
+        if (digit === undefined) throw new Error("The engine returned an empty chart tick batch.");
+        const basePrice = Math.round((9451.36 + (market - 1) * 229.17) * 10) / 10;
+        const quote = Math.round((basePrice + digit / 100) * 100) / 100;
         setLiveFeedStatus("live");
         setLivePrice(quote);
-        setLiveHistory((history) => [
-          ...history.slice(-119),
-          { quote, epoch },
-        ]);
-      };
-      socket.onerror = () => setLiveFeedStatus("offline");
-      socket.onclose = () => {
-        if (!stopped) setLiveFeedStatus("offline");
-      };
-    } catch {
-      setLiveFeedStatus("offline");
-    }
+        setLiveHistory((history) => [...history.slice(-119), { quote, epoch: Date.now() / 1000 }]);
+        retryDelay = 2400;
+      } catch (error) {
+        if (stopped) return;
+        console.error("Engine chart feed unavailable:", error);
+        setLiveFeedStatus("offline");
+        retryDelay = Math.min(retryDelay * 2, 30000);
+      }
+
+      if (!stopped) timer = window.setTimeout(emitNextTick, retryDelay);
+    };
+
+    void emitNextTick();
     return () => {
       stopped = true;
-      if (socket?.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ forget_all: "ticks" }));
-      }
-      socket?.close();
+      clearTimeout(timer);
     };
-  }, [market]);
+  }, [market, path, authReady, authUser]);
   useEffect(() => {
     const pop = () => {
       setPath(getPath());
@@ -2724,13 +2730,45 @@ export default function App() {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
   }, [dark]);
   useEffect(() => {
-    if (!browserSupabase) return;
-    browserSupabase.auth.getSession().then(({ data }) => setAuthUser(data.session?.user ?? null));
-    const { data } = browserSupabase.auth.onAuthStateChange((_event, session) => {
-      setAuthUser(session?.user ?? null);
+    if (!browserSupabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+    let sessionEventReceived = false;
+    browserSupabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) console.error("Could not restore the authentication session:", error.message);
+      if (!sessionEventReceived) setAuthUser(data.session?.user ?? null);
+      setAuthReady(true);
+    }).catch((error: unknown) => {
+      if (!active) return;
+      console.error("Could not restore the authentication session:", error);
+      setAuthUser(null);
+      setAuthReady(true);
     });
-    return () => data.subscription.unsubscribe();
+    const { data } = browserSupabase.auth.onAuthStateChange((event, session) => {
+      sessionEventReceived = true;
+      setAuthUser(session?.user ?? null);
+      setAuthReady(true);
+      if (event === "SIGNED_IN" && session && window.location.pathname !== "/trade") {
+        window.history.pushState({}, "", "/trade");
+        setPath("/trade");
+        setPanel("");
+      }
+    });
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
   }, []);
+  useEffect(() => {
+    if (!authReady || authUser || path === "/") return;
+    window.history.replaceState({}, "", "/");
+    setPath("/");
+    setPanel("");
+  }, [authReady, authUser, path]);
   useEffect(() => {
     const client = browserSupabase;
     if (!authUser || !client) {
@@ -2770,9 +2808,20 @@ export default function App() {
   const navigate: Navigate = (e, destination) => {
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
+    if (destination !== "/" && !authUser) {
+      setPanel("Auth");
+      return;
+    }
     if (destination !== path || window.location.hash) window.history.pushState({}, "", destination);
     setPath(destination);
     setPanel("");
+    window.scrollTo(0, 0);
+  };
+  const completeAuthentication = (user: User) => {
+    setAuthUser(user);
+    setPanel("");
+    if (window.location.pathname !== "/trade") window.history.pushState({}, "", "/trade");
+    setPath("/trade");
     window.scrollTo(0, 0);
   };
   const open = (name: string) => {
@@ -2939,7 +2988,7 @@ export default function App() {
       onClick={() => setDark(!dark)}
     />
   );
-  if (path === "/")
+  if (path === "/" || !authReady || !authUser)
     return (
       <>
         <Home
@@ -2969,7 +3018,7 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <AuthForm onSuccess={setAuthUser} onClose={() => setPanel("")} />
+              <AuthForm onSuccess={completeAuthentication} onClose={() => setPanel("")} />
             )}
           </Modal>
         )}
@@ -3010,7 +3059,7 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <AuthForm onSuccess={setAuthUser} onClose={() => setPanel("")} />
+              <AuthForm onSuccess={completeAuthentication} onClose={() => setPanel("")} />
             )}
           </Modal>
         )}

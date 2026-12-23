@@ -1,0 +1,79 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700;750;800&display=swap');
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Inter', sans-serif;
+  --color-page: var(--ui-page);
+  --color-panel: var(--ui-panel);
+  --color-inset: var(--ui-inset);
+  --color-stroke: var(--ui-stroke);
+  --color-ink: var(--ui-ink);
+  --color-muted: var(--ui-muted);
+  --color-brand: #ff6600;
+  --color-tint: var(--ui-tint);
+  --color-accent: var(--ui-accent);
+  --color-good: var(--ui-good);
+  --color-bad: var(--ui-bad);
+  --color-loss: var(--ui-loss);
+  --animate-preview-in: preview-in 420ms ease-out both;
+}
+
+@keyframes preview-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  :root {
+    --ui-page: #f6f8fa;
+    --ui-panel: #fff;
+    --ui-inset: #f0f2f5;
+    --ui-stroke: #d8dee4;
+    --ui-ink: #111827;
+    --ui-muted: #5e6878;
+    --ui-tint: #fff3e8;
+    --ui-accent: #ab3d00;
+    --ui-good: #1a7f37;
+    --ui-bad: #bf202c;
+    --ui-loss: #fff1f1;
+  }
+
+  [data-theme='dark'] {
+    color-scheme: dark;
+    --ui-page: #0d1117;
+    --ui-panel: #161b22;
+    --ui-inset: #21262d;
+    --ui-stroke: #30363d;
+    --ui-ink: #fff;
+    --ui-muted: #a3adb8;
+    --ui-tint: #372419;
+    --ui-accent: #ff9a59;
+    --ui-good: #3fb950;
+    --ui-bad: #ff7770;
+    --ui-loss: #371e24;
+  }
+
+  body { @apply bg-page font-sans text-sm text-ink antialiased tabular-nums; }
+  button:not(:disabled), summary { cursor: pointer; }
+
+  :where(a, button, input, select, textarea, summary, [role='button'], [role='tab']):focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      scroll-behavior: auto !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "description": "Trade volatility markets with live charts, digit insights, automated or manual controls, and convenient M-Pesa deposits, while admins manage deposits and user access.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

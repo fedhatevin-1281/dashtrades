@@ -1,0 +1,12 @@
+{
+  "rewrites": [
+    {
+      "source": "/admin_secret_portal",
+      "destination": "/"
+    },
+    {
+      "source": "/trade",
+      "destination": "/"
+    }
+  ]
+}

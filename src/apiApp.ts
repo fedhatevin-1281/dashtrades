@@ -4,6 +4,7 @@ import { adminRouter } from "./routes/admin.js";
 import { depositsRouter } from "./routes/deposits.js";
 import { profileRouter } from "./routes/profile.js";
 import { tradeRouter } from "./routes/trade.js";
+import { withdrawalsRouter } from "./routes/withdrawals.js";
 import "./config/supabase.js";
 
 const app = express();
@@ -48,6 +49,7 @@ app.use("/api/trade", tradeRouter);
 app.use("/api/deposits", depositsRouter);
 app.use("/api/admin", adminRouter);
 app.use("/api/profile", profileRouter);
+app.use("/api/withdrawals", withdrawalsRouter);
 
 app.use(
   (

@@ -229,6 +229,18 @@ type AdminDeposit = {
   created_at: string;
 };
 
+type AdminWithdrawal = {
+  request_id: string;
+  user_id: string;
+  email: string | null;
+  amount_usd: number | string;
+  amount_kes: number | string;
+  phone_number: string;
+  status: "pending" | "paid" | "rejected";
+  created_at: string;
+  processed_at: string | null;
+};
+
 type AdminAnalytics = {
   total_deposits_usd: number | string;
   total_deposits_kes: number | string;
@@ -247,10 +259,11 @@ async function loadAdminData(userId: string) {
   if (profileError) throw new Error(profileError.message);
   if (profile?.role !== "admin") throw new Error("Admin access required.");
 
-  const [analyticsResult, usersResult, depositsResult] = await Promise.all([
+  const [analyticsResult, usersResult, depositsResult, withdrawalsResult] = await Promise.all([
     browserSupabase.rpc("admin_get_analytics"),
     browserSupabase.rpc("admin_list_users"),
     browserSupabase.rpc("admin_list_deposits", { p_limit: 200 }),
+    apiRequest("/api/admin/withdrawals"),
   ]);
   if (analyticsResult.error) throw new Error(analyticsResult.error.message);
   if (usersResult.error) throw new Error(usersResult.error.message);
@@ -261,6 +274,7 @@ async function loadAdminData(userId: string) {
     analytics: analyticsData?.[0] ?? null,
     users: (usersResult.data ?? []) as AdminUser[],
     deposits: (depositsResult.data ?? []) as AdminDeposit[],
+    withdrawals: (withdrawalsResult.requests ?? []) as AdminWithdrawal[],
   };
 }
 
@@ -1970,6 +1984,126 @@ function ProfilePhoneForm({ phone, onSaved }: { phone: string; onSaved: (phone: 
   );
 }
 
+function WithdrawalRequestForm({
+  balance,
+  phone,
+  demo,
+  onOpenProfile,
+  onSwitchToReal,
+  onSubmit,
+}: {
+  balance: number;
+  phone: string;
+  demo: boolean;
+  onOpenProfile: () => void;
+  onSwitchToReal: () => void;
+  onSubmit: (amount: number) => Promise<void>;
+}) {
+  const [amount, setAmount] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const value = Number(amount);
+    if (!Number.isFinite(value) || value <= 0 || value > balance) {
+      setMessage("Enter an amount within your available real-account balance.");
+      return;
+    }
+    setBusy(true);
+    setMessage("");
+    try {
+      await onSubmit(value);
+      setAmount("");
+      setMessage(
+        "Request sent to the admin. The requested funds are reserved while it is reviewed.",
+      );
+    } catch (reason) {
+      setMessage(
+        reason instanceof Error ? reason.message : "Withdrawal request could not be sent.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (demo) {
+    return (
+      <div className="space-y-3">
+        <p className="text-muted">
+          Withdrawals use real-account funds only. Demo funds and demo trades are never eligible.
+        </p>
+        <button type="button" onClick={onSwitchToReal} className={`${primary} w-full`}>
+          Switch to real account
+        </button>
+      </div>
+    );
+  }
+
+  if (!phone) {
+    return (
+      <div className="space-y-3">
+        <p className="text-muted">Save an M-Pesa number before requesting a withdrawal.</p>
+        <button type="button" onClick={onOpenProfile} className={`${primary} w-full`}>
+          Add M-Pesa number
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <p className="text-muted">
+        Requests require at least one real-money trade. Demo trades do not count. An admin will
+        review the request; no payout is sent automatically.
+      </p>
+      <div className="rounded-lg border border-stroke bg-inset p-3">
+        <span className="text-xs font-bold uppercase text-muted">M-Pesa number</span>
+        <strong className="mt-1 block">{phone}</strong>
+        <span className="mt-2 block text-sm text-muted">
+          Available real balance: ${number(balance)} USD
+        </span>
+      </div>
+      <form onSubmit={submit} className="space-y-3">
+        <label className="grid gap-1.5 font-semibold">
+          Amount (USD)
+          <input
+            type="number"
+            required
+            min="0.01"
+            max={balance}
+            step="0.01"
+            value={amount}
+            onChange={(event) => setAmount(event.target.value)}
+            className={field}
+            placeholder="0.00"
+          />
+        </label>
+        {amount && Number.isFinite(Number(amount)) && (
+          <p className="text-sm text-muted">
+            Approximately {number(Number(amount) * currencyRate, 0)} KES
+          </p>
+        )}
+        {message && (
+          <p
+            role={message.startsWith("Request sent") ? "status" : "alert"}
+            className="text-sm text-muted"
+          >
+            {message}
+          </p>
+        )}
+        <button
+          type="submit"
+          disabled={busy || balance <= 0}
+          className={`${primary} w-full disabled:cursor-not-allowed disabled:opacity-60`}
+        >
+          {busy ? "Sending request…" : "Send withdrawal request"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
 function DepositForm({
   onSubmit,
   defaultPhone = "",
@@ -2098,6 +2232,7 @@ function Admin({
   const [query, setQuery] = useState("");
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [tx, setTx] = useState<Transaction[]>([]);
+  const [withdrawals, setWithdrawals] = useState<AdminWithdrawal[]>([]);
   const [analytics, setAnalytics] = useState<AdminAnalytics | null>(null);
   const [email, setEmail] = useState("");
   const [amount, setAmount] = useState("");
@@ -2114,6 +2249,7 @@ function Admin({
       setLoading(false);
       setUsers([]);
       setTx([]);
+      setWithdrawals([]);
       setAnalytics(null);
       return () => {
         active = false;
@@ -2124,6 +2260,7 @@ function Admin({
       .then((data) => {
         if (!active) return;
         setUsers(data.users);
+        setWithdrawals(data.withdrawals);
         setAnalytics(data.analytics);
         setTx(
           data.deposits.map((deposit) => ({
@@ -2150,6 +2287,7 @@ function Admin({
           );
           setUsers([]);
           setTx([]);
+          setWithdrawals([]);
           setAnalytics(null);
         }
       })
@@ -2174,6 +2312,7 @@ function Admin({
     if (!authUser) return;
     const data = await loadAdminData(authUser.id);
     setUsers(data.users);
+    setWithdrawals(data.withdrawals);
     setAnalytics(data.analytics);
     setTx(
       data.deposits.map((deposit) => ({
@@ -2192,6 +2331,29 @@ function Admin({
         at: Date.parse(deposit.created_at),
       })),
     );
+  }
+
+  async function reviewWithdrawal(request: AdminWithdrawal, action: "paid" | "rejected") {
+    setBusy(true);
+    setMessage("");
+    try {
+      await apiRequest(`/api/admin/withdrawals/${request.request_id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ action }),
+      });
+      setMessage(
+        action === "paid"
+          ? `Withdrawal for ${request.email || request.user_id} marked paid.`
+          : `Withdrawal for ${request.email || request.user_id} rejected and refunded.`,
+      );
+      await refresh();
+    } catch (reason) {
+      setMessage(
+        reason instanceof Error ? reason.message : "Withdrawal request could not be updated.",
+      );
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function add(e: FormEvent<HTMLFormElement>) {
@@ -2513,6 +2675,121 @@ function Admin({
                 </form>
               </section>
             </div>
+            <section className={`${card} min-w-0`}>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stroke p-4">
+                <div>
+                  <h2 className="text-base font-bold">Withdrawal Requests</h2>
+                  <p className="mt-1 text-sm text-muted">
+                    Requested funds are reserved. Mark as paid only after sending the M-Pesa payout;
+                    rejecting a request refunds the balance.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void refresh().catch((reason: unknown) =>
+                      setMessage(
+                        reason instanceof Error
+                          ? reason.message
+                          : "Admin data could not be refreshed.",
+                      ),
+                    )
+                  }
+                  className={`${control} px-3 font-semibold disabled:opacity-60`}
+                >
+                  Refresh requests
+                </button>
+              </div>
+              <div className="overflow-x-auto" tabIndex={0} aria-label="Withdrawal requests">
+                <table className="w-full min-w-[880px] text-left">
+                  <thead className="bg-page text-muted">
+                    <tr>
+                      {[
+                        "Request",
+                        "User",
+                        "Amount (USD / KES)",
+                        "M-Pesa number",
+                        "Status",
+                        "Requested",
+                        "Action",
+                      ].map((label) => (
+                        <th key={label} scope="col" className="px-3 py-3 font-semibold">
+                          {label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {withdrawals.map((request) => (
+                      <tr key={request.request_id} className="border-t border-stroke">
+                        <td className="whitespace-nowrap px-3 py-3 font-mono text-xs">
+                          {request.request_id.slice(0, 8)}
+                        </td>
+                        <td className="px-3 py-3">
+                          {request.email || request.user_id}
+                          <div className="text-xs text-muted">{request.user_id}</div>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3 font-semibold">
+                          ${number(Number(request.amount_usd))}
+                          <div className="font-normal text-muted">
+                            {number(Number(request.amount_kes), 0)} KES
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3">{request.phone_number}</td>
+                        <td
+                          className={`px-3 py-3 font-semibold ${request.status === "pending" ? "text-accent" : request.status === "rejected" ? "text-bad" : "text-good"}`}
+                        >
+                          {request.status}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3 text-muted">
+                          {new Date(request.created_at).toLocaleString([], {
+                            dateStyle: "medium",
+                            timeStyle: "short",
+                          })}
+                        </td>
+                        <td className="px-3 py-3">
+                          {request.status === "pending" ? (
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void reviewWithdrawal(request, "paid")}
+                                className={`${control} px-2 font-semibold text-good disabled:opacity-60`}
+                              >
+                                Mark paid
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void reviewWithdrawal(request, "rejected")}
+                                className={`${control} px-2 font-semibold text-bad disabled:opacity-60`}
+                              >
+                                Reject &amp; refund
+                              </button>
+                            </div>
+                          ) : request.processed_at ? (
+                            new Date(request.processed_at).toLocaleString([], {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            })
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    {!withdrawals.length && (
+                      <tr>
+                        <td colSpan={7} className="p-6 text-center text-muted">
+                          No withdrawal requests yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
             <section className={`${card} min-w-0`}>
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stroke p-4">
                 <h2 className="text-base font-bold">Trading Engine Access Control</h2>
@@ -3422,28 +3699,20 @@ export default function App() {
             </div>
           )}
           {panel === "Withdraw" && (
-            <div className="space-y-3">
-              <p className="text-muted">
-                Withdrawals will be sent to your saved M-Pesa mobile number.
-              </p>
-              <div className="rounded-lg border border-stroke bg-inset p-3">
-                <span className="text-xs font-bold uppercase text-muted">M-Pesa number</span>
-                <strong className="mt-1 block">{mpesaPhone || "Not saved yet"}</strong>
-              </div>
-              {mpesaPhone ? (
-                <p className="text-sm text-muted">
-                  Withdrawal processing is not enabled until the provider payout API is configured.
-                </p>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => open("Profile")}
-                  className={`${primary} w-full`}
-                >
-                  Add M-Pesa number
-                </button>
-              )}
-            </div>
+            <WithdrawalRequestForm
+              balance={liveBalance}
+              phone={mpesaPhone}
+              demo={demo}
+              onOpenProfile={() => open("Profile")}
+              onSwitchToReal={() => setDemo(false)}
+              onSubmit={async (amount) => {
+                const result = await apiRequest("/api/withdrawals", {
+                  method: "POST",
+                  body: JSON.stringify({ amount_usd: amount }),
+                });
+                setLiveBalance(Number(result.balance_usd));
+              }}
+            />
           )}
           {panel === "Notifications" && (
             <div className="space-y-2">

@@ -24,6 +24,11 @@ const engineSchema = z
     engine_tier: z.enum(["standard", "premium"]),
   })
   .strict();
+const withdrawalReviewSchema = z
+  .object({
+    action: z.enum(["paid", "rejected"]),
+  })
+  .strict();
 
 interface AdminUser {
   id: string;
@@ -66,6 +71,48 @@ adminRouter.post("/deposits/manual", async (req, res) => {
     amount_kes: result.amount_kes,
     balance_usd: result.balance_usd,
   });
+});
+
+adminRouter.get("/withdrawals", async (_req, res) => {
+  const { data, error } = await supabaseAdmin.rpc("admin_list_withdrawal_requests", {
+    p_limit: 200,
+  });
+  if (error) {
+    console.error("Admin withdrawal requests query failed:", error.message);
+    res.status(500).json({ error: "Withdrawal requests could not be loaded" });
+    return;
+  }
+  res.json({ requests: data ?? [] });
+});
+
+adminRouter.patch("/withdrawals/:requestId", async (req, res) => {
+  const requestId = z.string().uuid().safeParse(String(req.params.requestId));
+  const body = withdrawalReviewSchema.safeParse(req.body);
+  if (!requestId.success || !body.success) {
+    res.status(400).json({ error: "Invalid withdrawal request or action" });
+    return;
+  }
+
+  const { data, error } = await supabaseAdmin.rpc("admin_review_withdrawal_request", {
+    p_admin_id: req.authUser!.id,
+    p_request_id: requestId.data,
+    p_action: body.data.action,
+  });
+  if (error) {
+    if (error.message.includes("withdrawal_request_not_found")) {
+      res.status(404).json({ error: "Withdrawal request not found" });
+      return;
+    }
+    if (error.message.includes("withdrawal_request_already_processed")) {
+      res.status(409).json({ error: "Withdrawal request was already processed" });
+      return;
+    }
+    console.error("Admin withdrawal request review failed:", error.message);
+    res.status(500).json({ error: "Withdrawal request could not be updated" });
+    return;
+  }
+  const result = Array.isArray(data) ? data[0] : data;
+  res.json(result);
 });
 
 adminRouter.get("/analytics", async (_req, res) => {

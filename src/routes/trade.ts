@@ -40,7 +40,7 @@ const tradeSchema = z
 export const tradeRouter = Router();
 
 const feedSchema = z.object({
-  count: z.coerce.number().int().min(1).max(20).default(20),
+  count: z.coerce.number().int().min(1).max(120).default(120),
 });
 
 tradeRouter.get("/feed", optionalAuth, async (req, res) => {

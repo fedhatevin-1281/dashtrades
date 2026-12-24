@@ -1185,13 +1185,15 @@ function MarketChart({
   const source = history.length
     ? history.map((item) => item.quote)
     : sample.map((value) => 9451.36 + value);
-  const data = source
-    .slice(zoom * 12)
-    .filter((_, i) => interval === 1 || i % 3 === 0 || i === source.length - zoom * 12 - 1);
+  const zoomStart = Math.min(zoom * 12, Math.max(0, source.length - 2));
+  const visibleSource = source.slice(zoomStart);
+  const data = visibleSource.filter(
+    (_, i) => interval === 1 || i % 3 === 0 || i === visibleSource.length - 1,
+  );
   const minimum = Math.min(...data);
   const range = Math.max(...data) - minimum || 1;
   const points = data.map((v, i) => [
-    (i * 1000) / (data.length - 1),
+    data.length === 1 ? 1000 : (i * 1000) / (data.length - 1),
     213 - ((v - minimum) / range) * 170,
   ]);
   const line = points.map(([x, y]) => `${x},${y}`).join(" ");
@@ -1521,17 +1523,17 @@ function DigitBias({
             key={i}
             className={`flex min-w-0 flex-col items-center rounded-md border py-1.5 sm:py-2 ${i === hot ? "border-brand/50 bg-tint text-accent" : i === cold ? "border-bad/25 bg-loss text-bad" : "border-stroke bg-page text-muted"}`}
           >
-            <span className="text-xs font-semibold tracking-[-.05em] sm:tracking-normal">
+            <span className="relative z-10 text-xs font-semibold tracking-[-.05em] sm:tracking-normal">
               {v.toFixed(1)}
               <span className="hidden min-[365px]:inline">%</span>
             </span>
-            <div className="my-1.5 flex h-9 w-full items-end justify-center sm:h-12">
+            <div className="my-1.5 flex h-9 w-full items-end justify-center overflow-hidden sm:h-12">
               <div
-                style={{ height: `${32 + (v - 7) * 13}%` }}
+                style={{ height: `${Math.max(12, Math.min(100, v * 5))}%` }}
                 className={`w-1/2 max-w-6 rounded-t-[4px] ${i === hot ? "bg-brand" : i === cold ? "bg-[#cf222e]" : "bg-stroke"}`}
               />
             </div>
-            <span className={`font-bold ${i !== hot && i !== cold ? "text-ink" : ""}`}>{i}</span>
+            <span className={`relative z-10 font-bold ${i !== hot && i !== cold ? "text-ink" : ""}`}>{i}</span>
           </div>
         ))}
       </div>
@@ -2661,14 +2663,44 @@ export default function App() {
     let timer: number | undefined;
     let queuedDigits: number[] = [];
     let retryDelay = 2400;
+    let nextFeedRetry = 0;
+    let simulatedQuote: number | null = null;
+    let historyInitialized = false;
+    const chartTickInterval = 1000;
+    const basePrice = Math.round((9451.36 + (market - 1) * 229.17) * 10) / 10;
+
+    const nextSimulatedQuote = () => {
+      const previous = simulatedQuote ?? basePrice;
+      const volatility = market % 2 === 0 ? 1.15 : 0.75;
+      const movement = (Math.random() - 0.5) * volatility * 2;
+      const meanReversion = (basePrice - previous) * 0.025;
+      const quote = Math.max(
+        basePrice - 12,
+        Math.min(basePrice + 12, previous + movement + meanReversion),
+      );
+      simulatedQuote = Math.round(quote * 100) / 100;
+      return simulatedQuote;
+    };
+
+    const seedSimulatedHistory = () => {
+      const now = Date.now() / 1000;
+      const history = Array.from({ length: 60 }, (_, index) => ({
+        quote: nextSimulatedQuote(),
+        epoch: now - (60 - index) * (chartTickInterval / 1000),
+      }));
+      setLiveHistory(history);
+      setLivePrice(simulatedQuote);
+      historyInitialized = true;
+    };
+
     setLiveFeedStatus("connecting");
     setLiveHistory([]);
     setLivePrice(null);
     const emitNextTick = async () => {
       if (stopped) return;
       try {
-        if (queuedDigits.length === 0) {
-          const feed = await apiRequest("/api/trade/feed?count=20", {}, false);
+        if (queuedDigits.length === 0 && Date.now() >= nextFeedRetry) {
+          const feed = await apiRequest("/api/trade/feed?count=120", {}, false);
           if (stopped) return;
           if (
             !Array.isArray(feed.ticks) ||
@@ -2677,25 +2709,48 @@ export default function App() {
           ) {
             throw new Error("The engine returned an invalid chart tick batch.");
           }
-          queuedDigits = [...feed.ticks];
+          if (!historyInitialized) {
+            const initialTicks = feed.ticks.slice(0, 60);
+            const now = Date.now() / 1000;
+            const history = initialTicks.map((digit: number, index: number) => ({
+              quote: Math.round((basePrice + digit / 100) * 100) / 100,
+              epoch: now - (initialTicks.length - index) * (chartTickInterval / 1000),
+            }));
+            if (history.length > 0) {
+              setLiveHistory(history);
+              simulatedQuote = history[history.length - 1].quote;
+              setLivePrice(simulatedQuote);
+              historyInitialized = true;
+            }
+            queuedDigits = feed.ticks.slice(initialTicks.length);
+          } else {
+            queuedDigits = [...feed.ticks];
+          }
+          retryDelay = 2400;
         }
-
-        const digit = queuedDigits.shift();
-        if (digit === undefined) throw new Error("The engine returned an empty chart tick batch.");
-        const basePrice = Math.round((9451.36 + (market - 1) * 229.17) * 10) / 10;
-        const quote = Math.round((basePrice + digit / 100) * 100) / 100;
-        setLiveFeedStatus("live");
-        setLivePrice(quote);
-        setLiveHistory((history) => [...history.slice(-119), { quote, epoch: Date.now() / 1000 }]);
-        retryDelay = 2400;
       } catch (error) {
         if (stopped) return;
         console.error("Engine chart feed unavailable:", error);
-        setLiveFeedStatus("offline");
+        if (!historyInitialized) seedSimulatedHistory();
+        nextFeedRetry = Date.now() + retryDelay * 2;
         retryDelay = Math.min(retryDelay * 2, 30000);
       }
 
-      if (!stopped) timer = window.setTimeout(emitNextTick, retryDelay);
+      if (stopped) return;
+      const digit = queuedDigits.shift();
+      const quote =
+        digit === undefined
+          ? nextSimulatedQuote()
+          : Math.round((basePrice + digit / 100) * 100) / 100;
+      if (digit === undefined) setLiveFeedStatus("offline");
+      else {
+        simulatedQuote = quote;
+        setLiveFeedStatus("live");
+      }
+      setLivePrice(quote);
+      setLiveHistory((history) => [...history.slice(-119), { quote, epoch: Date.now() / 1000 }]);
+
+      if (!stopped) timer = window.setTimeout(emitNextTick, chartTickInterval);
     };
 
     void emitNextTick();
@@ -3352,13 +3407,6 @@ export default function App() {
               >
                 Switch account
               </button>
-              <a
-                href="/admin_secret_portal"
-                onClick={(e) => navigate(e, "/admin_secret_portal")}
-                className={`${control} flex items-center justify-between px-3 font-semibold`}
-              >
-                Open admin preview <Icon name="arrow" size={16} />
-              </a>
               <button
                 type="button"
                 onClick={async () => {
